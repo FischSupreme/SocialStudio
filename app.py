@@ -1,4 +1,4 @@
-import os, time, secrets, tempfile, json, re, webbrowser, threading, hmac
+import base64, os, time, secrets, tempfile, json, re, webbrowser, threading, hmac
 from pathlib import Path
 from datetime import timedelta
 from urllib.parse import urlencode, urlparse
@@ -37,7 +37,7 @@ def csrf():
 
 def err(e):
     s=str(e)
-    for key in ['GEMINI_API_KEY','META_APP_SECRET','TIKTOK_CLIENT_SECRET']:
+    for key in ['GEMINI_API_KEY','META_APP_SECRET','TIKTOK_CLIENT_SECRET','BUFFER_API_KEY']:
         v=os.getenv(key)
         if v: s=s.replace(v,'[redacted]')
     # Avoid exposing request URLs or token-like material.
@@ -54,15 +54,45 @@ def checked(r):
         raise RuntimeError(f'Provider HTTP {r.status_code}: {e or d.get("message") or "request failed"}')
     return d
 
-def graph(method, path, token=None, **data):
-    kw={'params' if method=='GET' else 'data':data}
-    return checked(requests.request(method, GRAPH+'/'+path.lstrip('/'),headers={'Authorization':'Bearer '+token} if token else {},timeout=60,**kw))
+PLATFORMS=('facebook','instagram','tiktok')
+def buffer(query,variables=None):
+    key=os.getenv('BUFFER_API_KEY')
+    if not key: raise ValueError('One-time setup: configure BUFFER_API_KEY on Render.')
+    r=requests.post('https://api.buffer.com',json={'query':query,'variables':variables or {}},headers={'Authorization':'Bearer '+key},timeout=30,allow_redirects=False)
+    if not r.ok: raise RuntimeError('Buffer API HTTP '+str(r.status_code)+'. Check your API key and permissions.')
+    d=r.json()
+    if d.get('errors'): raise RuntimeError('; '.join(str(e.get('message','Buffer error')) for e in d['errors']))
+    return d['data']
 
-def upload(url, token, path, prefix):
-    u=urlparse(url)
-    if u.scheme!='https' or u.hostname!='rupload.facebook.com' or not u.path.startswith(prefix): raise RuntimeError('Unexpected upload URL from Meta.')
-    with open(path,'rb') as f:
-        return checked(requests.post(url,data=f,headers={'Authorization':'OAuth '+token,'offset':'0','file_size':str(os.path.getsize(path)),'Content-Type':'application/octet-stream'},timeout=(15,240),allow_redirects=False))
+def sync_accounts():
+    orgs=buffer('query { account { organizations { id name } } }')['account']['organizations']
+    wanted=os.getenv('BUFFER_ORGANIZATION_ID','')
+    if wanted: orgs=[o for o in orgs if o['id']==wanted]
+    if len(orgs)!=1: raise ValueError('Configure BUFFER_ORGANIZATION_ID to choose one Buffer organization.')
+    org=orgs[0]['id']
+    channels=buffer('query Channels($org: OrganizationId!) { channels(input:{organizationId:$org}) { id name displayName service type isDisconnected isLocked } }',{'org':org})['channels']
+    found={}
+    for a in channels:
+        k=a['service'].lower(); typ=a['type'].lower()
+        if k not in PLATFORMS or a['isDisconnected'] or a['isLocked']: continue
+        if (k=='instagram' and typ=='profile') or (k=='facebook' and typ!='page'): continue
+        found.setdefault(k,[]).append(dict(id=a['id'],name=a.get('displayName') or a['name'],org=org))
+    ACCOUNTS.clear(); ACCOUNTS.update(found)
+    for k in PLATFORMS:
+        if k not in found: SELECTED.pop(k,None)
+        elif not any(a['id']==SELECTED.get(k) for a in found[k]): SELECTED[k]=found[k][0]['id']
+
+def buffer_upload(p,org):
+    key=os.environ['BUFFER_API_KEY']; size=os.path.getsize(p)
+    if size>100*1024*1024: raise ValueError('Maximum video size is 100 MB in this version.')
+    enc=lambda x:base64.b64encode(x.encode()).decode()
+    headers={'Authorization':'Bearer '+key,'Tus-Resumable':'1.0.0','Content-Type':'application/offset+octet-stream','Upload-Length':str(size),'Upload-Metadata':'filename '+enc('video.mp4')+',organizationId '+enc(org)}
+    with open(p,'rb') as f:
+        r=requests.post('https://uploads.buffer.com/uploads',data=f,headers=headers,timeout=(15,240),allow_redirects=False)
+    if r.status_code!=201: raise RuntimeError('Buffer upload failed (HTTP '+str(r.status_code)+').')
+    d=r.json()
+    if d.get('status')!='ready' or not d.get('id'): raise RuntimeError('Buffer did not confirm that the uploaded video is ready.')
+    return d['id']
 
 @app.before_request
 def protect():
@@ -113,57 +143,18 @@ def home(): return send_from_directory(ROOT,'index.html')
 
 @app.get('/api/state')
 def state():
-    return jsonify(csrf=csrf(),ai=bool(os.getenv('GEMINI_API_KEY')),meta=bool(os.getenv('META_APP_ID') and os.getenv('META_APP_SECRET')),tiktok=bool(os.getenv('TIKTOK_CLIENT_KEY') and os.getenv('TIKTOK_CLIENT_SECRET')),accounts={k:[{x:y for x,y in a.items() if x!='token'} for a in v] for k,v in ACCOUNTS.items()},selected=SELECTED)
+    warning=''
+    if os.getenv('BUFFER_API_KEY'):
+        try: sync_accounts()
+        except Exception as e:
+            ACCOUNTS.clear(); SELECTED.clear(); warning=err(e)
+    else: warning='One-time setup required: add BUFFER_API_KEY in Render.'
+    return jsonify(csrf=csrf(),ai=bool(os.getenv('GEMINI_API_KEY')),buffer=bool(os.getenv('BUFFER_API_KEY')),accounts=ACCOUNTS,selected=SELECTED,warning=warning)
 
 @app.get('/connect/<platform>')
 def connect(platform):
-    if platform not in ('facebook','instagram','tiktok'): return 'Unknown platform',404
-    nonce=secrets.token_urlsafe(32); session['oauth_state']=nonce; session['oauth_platform']=platform
-    if platform=='tiktok':
-        if not os.getenv('TIKTOK_CLIENT_KEY') or not os.getenv('TIKTOK_CLIENT_SECRET'): return redirect('/?notice=TikTok+developer+login+is+not+configured')
-        q=dict(client_key=os.getenv('TIKTOK_CLIENT_KEY'),response_type='code',scope='user.info.basic',redirect_uri=BASE+'/callback/tiktok',state=nonce)
-        return redirect('https://www.tiktok.com/v2/auth/authorize/?'+urlencode(q))
-    if not os.getenv('META_APP_ID') or not os.getenv('META_APP_SECRET'): return redirect('/?notice=Meta+developer+setup+is+required')
-    q=dict(client_id=os.getenv('META_APP_ID'),redirect_uri=BASE+'/callback/meta',state=nonce,response_type='code',scope='pages_show_list,pages_read_engagement,pages_manage_posts,instagram_basic,instagram_content_publish')
-    if os.getenv('META_CONFIG_ID'): q['config_id']=os.getenv('META_CONFIG_ID'); q.pop('scope')
-    return redirect('https://www.facebook.com/'+VERSION+'/dialog/oauth?'+urlencode(q))
-
-@app.get('/callback/<provider>')
-def callback(provider):
-    try:
-        nonce=session.pop('oauth_state',None); platform=session.pop('oauth_platform',None)
-        if not nonce or nonce!=request.args.get('state') or (provider=='tiktok')!=(platform=='tiktok'): raise RuntimeError('Login session expired. Connect again.')
-        if request.args.get('error') or not request.args.get('code'): raise RuntimeError('Login was cancelled or denied.')
-        code=request.args['code']
-        if provider=='tiktok':
-            d=checked(requests.post('https://open.tiktokapis.com/v2/oauth/token/',data=dict(client_key=os.getenv('TIKTOK_CLIENT_KEY'),client_secret=os.getenv('TIKTOK_CLIENT_SECRET'),code=code,grant_type='authorization_code',redirect_uri=BASE+'/callback/tiktok'),timeout=30))
-            token=d['access_token']; u=requests.get('https://open.tiktokapis.com/v2/user/info/',params={'fields':'open_id,display_name'},headers={'Authorization':'Bearer '+token},timeout=30).json()
-            user=u.get('data',{}).get('user');
-            if not user: raise RuntimeError('TikTok could not verify the account.')
-            ACCOUNTS['tiktok']=[dict(id=user['open_id'],name=user.get('display_name','TikTok account'))]; SELECTED['tiktok']=user['open_id']
-        elif provider=='meta':
-            token=graph('GET','oauth/access_token',client_id=os.getenv('META_APP_ID'),client_secret=os.getenv('META_APP_SECRET'),redirect_uri=BASE+'/callback/meta',code=code)['access_token']
-            # Exchange when available; keep the original token if provider declines.
-            try: token=graph('GET','oauth/access_token',grant_type='fb_exchange_token',client_id=os.getenv('META_APP_ID'),client_secret=os.getenv('META_APP_SECRET'),fb_exchange_token=token)['access_token']
-            except Exception: pass
-            pages=[]; cursor=None
-            for _ in range(20):
-                d=graph('GET','me/accounts',token,fields='id,name,access_token,instagram_business_account{id,username}',limit=100,**({'after':cursor} if cursor else {})); pages.extend(d.get('data',[])); cursor=d.get('paging',{}).get('cursors',{}).get('after')
-                if not d.get('paging',{}).get('next') or not cursor: break
-            fb=[]; ig=[]
-            for p in pages:
-                if not p.get('access_token'): continue
-                fb.append(dict(id=p['id'],name=p['name'],token=p['access_token']))
-                i=p.get('instagram_business_account')
-                if i: ig.append(dict(id=i['id'],name='@'+i.get('username',i['id']),token=p['access_token']))
-            ACCOUNTS['facebook']=fb; ACCOUNTS['instagram']=ig
-            for k in ('facebook','instagram'):
-                SELECTED.pop(k,None)
-                if ACCOUNTS[k]: SELECTED[k]=ACCOUNTS[k][0]['id']
-            if not fb: raise RuntimeError('No manageable Facebook Pages were returned. Check permissions and Page roles.')
-        else: raise RuntimeError('Unknown login provider.')
-        return redirect('/?notice=Account+connection+completed')
-    except Exception as e: return redirect('/?'+urlencode({'notice':err(e)}))
+    if platform not in PLATFORMS: return 'Unknown platform',404
+    return redirect('https://publish.buffer.com/')
 
 @app.post('/api/select')
 def select():
@@ -181,6 +172,7 @@ def save_video():
     fd,p=tempfile.mkstemp(suffix='.mp4'); os.close(fd)
     try:
         f.save(p)
+        if os.path.getsize(p)>100*1024*1024: raise ValueError('Maximum video size is 100 MB.')
         with open(p,'rb') as x: magic=x.read(32)
         if b'ftyp' not in magic: raise ValueError('The selected file does not appear to be an MP4.')
         return p
@@ -210,36 +202,28 @@ def ai():
             except Exception: pass
         if p: Path(p).unlink(missing_ok=True)
 
-def publish(k,a,p,copy,job):
-    token=a['token']; ident=a['id']; text='\n\n'.join(x for x in (copy['caption'],copy['description'],copy['hashtags']) if x)
-    if k=='facebook':
-        d=graph('POST',ident+'/video_reels',token,upload_phase='start'); vid=d['video_id']
-        upload(d['upload_url'],token,p,'/video-upload/')
-        d=graph('POST',ident+'/video_reels',token,upload_phase='finish',video_id=vid,video_state='PUBLISHED',description=text,title=copy['title'])
-        if not d.get('success'): raise RuntimeError('Facebook did not confirm the publish request.')
-        for _ in range(30):
-            s=graph('GET',vid,token,fields='status').get('status',{}); phase=s.get('publishing_phase',{}).get('status',''); status=s.get('video_status','')
-            if phase=='complete': return dict(state='published',message='Facebook confirmed publishing.',id=vid)
-            if phase in ('error','failed') or status in ('error','failed'): raise RuntimeError('Facebook reported a processing or publishing failure.')
-            time.sleep(3)
-        return dict(state='submitted',message='Facebook accepted the publish request; final status is not yet confirmed.',id=vid)
-    d=graph('POST',ident+'/media',token,media_type='REELS',upload_type='resumable',caption=text,share_to_feed='true'); cid=d['id']
-    upload(d.get('uri') or 'https://rupload.facebook.com/ig-api-upload/'+VERSION+'/'+cid,token,p,'/ig-api-upload/')
-    for _ in range(60):
-        status=graph('GET',cid,token,fields='status_code').get('status_code')
-        if status=='FINISHED': break
-        if status in ('ERROR','EXPIRED'): raise RuntimeError('Instagram video processing failed: '+status)
-        time.sleep(5)
-    else: return dict(state='submitted',message='Instagram container is still processing; not published. Check before retrying.',id=cid)
-    d=graph('POST',ident+'/media_publish',token,creation_id=cid)
-    return dict(state='published',message='Instagram confirmed publication.',id=d['id'])
+def publish(k,a,asset,copy):
+    text='\n\n'.join(x for x in (copy['title'] if k=='facebook' else '',copy['caption'],copy['description'],copy['hashtags']) if x)
+    inp=dict(text=text,channelId=a['id'],schedulingType='automatic',mode='shareNow',assets=[{'video':{'id':asset}}],needsApproval=False)
+    if k=='facebook': inp['metadata']={'facebook':{'type':'reel'}}
+    if k=='instagram': inp['metadata']={'instagram':{'type':'reel','shouldShareToFeed':True}}
+    result=buffer('mutation Create($input:CreatePostInput!) { createPost(input:$input) { ... on PostActionSuccess { post { id status } } ... on MutationError { message } } }',{'input':inp})['createPost']
+    if not result.get('post'): raise RuntimeError(result.get('message','Buffer rejected the post.'))
+    post=result['post']; pid=post['id']; status=post['status']
+    if status=='sent': return dict(state='published',message='Buffer confirmed delivery.',id=pid)
+    if status=='error': return dict(state='error',message='Buffer reported a publishing error. Check Buffer.',id=pid)
+    if status in ('draft','needs_approval'): return dict(state='submitted',message='Saved in Buffer; not published. Review required.',id=pid)
+    return dict(state='submitted',message='Buffer accepted the immediate publish request. Check Buffer for final delivery.',id=pid)
 
 def work(jid,p,targets,copy):
     try:
+        assets={}
         for k,a in targets.items():
-            JOBS[jid][k]={'state':'working','message':'Uploading and processing…'}
-            try: JOBS[jid][k]=publish(k,a,p,copy,jid)
-            except Exception as e: JOBS[jid][k]={'state':'error','message':err(e)+' Check the platform before retrying.'}
+            JOBS[jid][k]={'state':'working','message':'Uploading video and requesting publication…'}
+            try:
+                if a['org'] not in assets: assets[a['org']]=buffer_upload(p,a['org'])
+                JOBS[jid][k]=publish(k,a,assets[a['org']],copy)
+            except Exception as e: JOBS[jid][k]={'state':'error','message':err(e)+' Check Buffer before retrying.'}
     finally: Path(p).unlink(missing_ok=True)
 
 @app.post('/api/publish')
@@ -248,9 +232,12 @@ def start():
     try:
         if request.form.get('consent')!='yes': raise ValueError('Confirm that you want to publish to the selected accounts.')
         choices=json.loads(request.form.get('platforms','[]'))
-        if not isinstance(choices,list) or not choices or any(k not in ('instagram','facebook') for k in choices): raise ValueError('Select Facebook or Instagram for direct publishing.')
+        if not isinstance(choices,list) or not choices or any(k not in PLATFORMS for k in choices): raise ValueError('Select at least one supported platform.')
+        prior=SELECTED.copy()
+        sync_accounts()
         targets={}
         for k in choices:
+            if SELECTED.get(k)!=prior.get(k): raise ValueError('Account changed. Refresh and confirm your destinations again.')
             a=next((a for a in ACCOUNTS.get(k,[]) if a['id']==SELECTED.get(k)),None)
             if not a: raise ValueError('Connect and select your '+k+' account first.')
             targets[k]=a.copy()

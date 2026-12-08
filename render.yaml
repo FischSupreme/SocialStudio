@@ -15,9 +15,5 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
-      - key: META_APP_ID
+      - key: BUFFER_API_KEY
         sync: false
-      - key: META_APP_SECRET
-        sync: false
-      - key: META_VERSION
-        value: v27.0
