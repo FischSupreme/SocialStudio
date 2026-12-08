@@ -11,6 +11,7 @@ load_dotenv(ROOT/'.env')
 app=Flask(__name__, static_folder=None)
 BASE=(os.getenv('BASE_URL') or os.getenv('RENDER_EXTERNAL_URL') or 'http://localhost:8765').rstrip('/')
 HOSTED=bool(os.getenv('RENDER')) or urlparse(BASE).hostname not in ('localhost','127.0.0.1')
+if HOSTED: raise RuntimeError("Direct Browser edition must run locally, not on a public web host.")
 PASSWORD=os.getenv('STUDIO_PASSWORD','')
 SECRET=os.getenv('SESSION_SECRET','')
 if HOSTED and (len(PASSWORD)<16 or len(SECRET)<32 or not BASE.startswith('https://')):
@@ -21,7 +22,7 @@ AUTH=HOSTED or bool(PASSWORD)
 LOGIN_LOCK=threading.Lock(); FAILED=[]
 VERSION=os.getenv('META_VERSION','v27.0')
 GRAPH='https://graph.facebook.com/'+VERSION
-ACCOUNTS={}; SELECTED={}; JOBS={}; POOL=ThreadPoolExecutor(max_workers=3)
+ACCOUNTS={}; SELECTED={}; JOBS={}; POOL=ThreadPoolExecutor(max_workers=1)
 def signed_in():
     if not session.get('authenticated'):
         return False
@@ -53,46 +54,6 @@ def checked(r):
         if isinstance(e,dict): e=e.get('message') or e.get('code') or str(e)
         raise RuntimeError(f'Provider HTTP {r.status_code}: {e or d.get("message") or "request failed"}')
     return d
-
-PLATFORMS=('facebook','instagram','tiktok')
-def buffer(query,variables=None):
-    key=os.getenv('BUFFER_API_KEY')
-    if not key: raise ValueError('One-time setup: configure BUFFER_API_KEY on Render.')
-    r=requests.post('https://api.buffer.com',json={'query':query,'variables':variables or {}},headers={'Authorization':'Bearer '+key},timeout=30,allow_redirects=False)
-    if not r.ok: raise RuntimeError('Buffer API HTTP '+str(r.status_code)+'. Check your API key and permissions.')
-    d=r.json()
-    if d.get('errors'): raise RuntimeError('; '.join(str(e.get('message','Buffer error')) for e in d['errors']))
-    return d['data']
-
-def sync_accounts():
-    orgs=buffer('query { account { organizations { id name } } }')['account']['organizations']
-    wanted=os.getenv('BUFFER_ORGANIZATION_ID','')
-    if wanted: orgs=[o for o in orgs if o['id']==wanted]
-    if len(orgs)!=1: raise ValueError('Configure BUFFER_ORGANIZATION_ID to choose one Buffer organization.')
-    org=orgs[0]['id']
-    channels=buffer('query Channels($org: OrganizationId!) { channels(input:{organizationId:$org}) { id name displayName service type isDisconnected isLocked } }',{'org':org})['channels']
-    found={}
-    for a in channels:
-        k=a['service'].lower(); typ=a['type'].lower()
-        if k not in PLATFORMS or a['isDisconnected'] or a['isLocked']: continue
-        if (k=='instagram' and typ=='profile') or (k=='facebook' and typ!='page'): continue
-        found.setdefault(k,[]).append(dict(id=a['id'],name=a.get('displayName') or a['name'],org=org))
-    ACCOUNTS.clear(); ACCOUNTS.update(found)
-    for k in PLATFORMS:
-        if k not in found: SELECTED.pop(k,None)
-        elif not any(a['id']==SELECTED.get(k) for a in found[k]): SELECTED[k]=found[k][0]['id']
-
-def buffer_upload(p,org):
-    key=os.environ['BUFFER_API_KEY']; size=os.path.getsize(p)
-    if size>100*1024*1024: raise ValueError('Maximum video size is 100 MB in this version.')
-    enc=lambda x:base64.b64encode(x.encode()).decode()
-    headers={'Authorization':'Bearer '+key,'Tus-Resumable':'1.0.0','Content-Type':'application/offset+octet-stream','Upload-Length':str(size),'Upload-Metadata':'filename '+enc('video.mp4')+',organizationId '+enc(org)}
-    with open(p,'rb') as f:
-        r=requests.post('https://uploads.buffer.com/uploads',data=f,headers=headers,timeout=(15,240),allow_redirects=False)
-    if r.status_code!=201: raise RuntimeError('Buffer upload failed (HTTP '+str(r.status_code)+').')
-    d=r.json()
-    if d.get('status')!='ready' or not d.get('id'): raise RuntimeError('Buffer did not confirm that the uploaded video is ready.')
-    return d['id']
 
 @app.before_request
 def protect():
@@ -141,31 +102,6 @@ def headers(r):
 @app.get('/')
 def home(): return send_from_directory(ROOT,'index.html')
 
-@app.get('/api/state')
-def state():
-    warning=''
-    if os.getenv('BUFFER_API_KEY'):
-        try: sync_accounts()
-        except Exception as e:
-            ACCOUNTS.clear(); SELECTED.clear(); warning=err(e)
-    else: warning='One-time setup required: add BUFFER_API_KEY in Render.'
-    return jsonify(csrf=csrf(),ai=bool(os.getenv('GEMINI_API_KEY')),buffer=bool(os.getenv('BUFFER_API_KEY')),accounts=ACCOUNTS,selected=SELECTED,warning=warning)
-
-@app.get('/connect/<platform>')
-def connect(platform):
-    if platform not in PLATFORMS: return 'Unknown platform',404
-    return redirect('https://publish.buffer.com/')
-
-@app.post('/api/select')
-def select():
-    d=request.get_json(); k=d.get('platform'); id=d.get('id')
-    if not any(a['id']==id for a in ACCOUNTS.get(k,[])): return jsonify(error='Unknown account'),400
-    SELECTED[k]=id; return jsonify(ok=True)
-
-@app.post('/api/disconnect')
-def disconnect():
-    k=request.get_json().get('platform'); ACCOUNTS.pop(k,None); SELECTED.pop(k,None); return jsonify(ok=True)
-
 def save_video():
     f=request.files.get('video')
     if not f or not f.filename.lower().endswith('.mp4'): raise ValueError('Select an MP4 video.')
@@ -202,53 +138,118 @@ def ai():
             except Exception: pass
         if p: Path(p).unlink(missing_ok=True)
 
-def publish(k,a,asset,copy):
-    text='\n\n'.join(x for x in (copy['title'] if k=='facebook' else '',copy['caption'],copy['description'],copy['hashtags']) if x)
-    inp=dict(text=text,channelId=a['id'],schedulingType='automatic',mode='shareNow',assets=[{'video':{'id':asset}}],needsApproval=False)
-    if k=='facebook': inp['metadata']={'facebook':{'type':'reel'}}
-    if k=='instagram': inp['metadata']={'instagram':{'type':'reel','shouldShareToFeed':True}}
-    result=buffer('mutation Create($input:CreatePostInput!) { createPost(input:$input) { ... on PostActionSuccess { post { id status } } ... on MutationError { message } } }',{'input':inp})['createPost']
-    if not result.get('post'): raise RuntimeError(result.get('message','Buffer rejected the post.'))
-    post=result['post']; pid=post['id']; status=post['status']
-    if status=='sent': return dict(state='published',message='Buffer confirmed delivery.',id=pid)
-    if status=='error': return dict(state='error',message='Buffer reported a publishing error. Check Buffer.',id=pid)
-    if status in ('draft','needs_approval'): return dict(state='submitted',message='Saved in Buffer; not published. Review required.',id=pid)
-    return dict(state='submitted',message='Buffer accepted the immediate publish request. Check Buffer for final delivery.',id=pid)
 
-def work(jid,p,targets,copy):
+PLATFORMS=('tiktok','instagram','facebook')
+URLS={'tiktok':'https://www.tiktok.com/tiktokstudio/upload','instagram':'https://www.instagram.com/','facebook':'https://www.facebook.com/reels/create/'}
+LABELS={'tiktok':'TikTok','instagram':'Instagram','facebook':'Facebook'}
+# Browser and profile are local to the account owner's computer. Never capture credentials.
+PROFILE=Path(os.getenv('LOCALAPPDATA',str(Path.home()/'.local/share')))/'SocialStudio'/'browser'
+PROFILE.mkdir(parents=True,exist_ok=True)
+BROWSER=None; PW=None; PAGES={}; BROWSER_LOCK=threading.Lock(); ACTIVE=False
+
+def context():
+    global BROWSER,PW
+    if BROWSER is not None:
+        try:
+            if BROWSER.pages: return BROWSER
+        except Exception: pass
+        try: BROWSER.close()
+        except Exception: pass
+    if PW is not None:
+        try: PW.stop()
+        except Exception: pass
+    from playwright.sync_api import sync_playwright
+    PW=sync_playwright().start()
+    BROWSER=PW.chromium.launch_persistent_context(str(PROFILE),headless=False,viewport=None,accept_downloads=False)
+    PAGES.clear()
+    return BROWSER
+
+def open_platform(k):
+    c=context(); page=PAGES.get(k)
+    if page is None or page.is_closed(): page=c.new_page(); PAGES[k]=page
+    page.goto(URLS[k],wait_until='domcontentloaded',timeout=45000)
+    page.bring_to_front()
+    return page
+
+def connect_worker(k):
     try:
-        assets={}
-        for k,a in targets.items():
-            JOBS[jid][k]={'state':'working','message':'Uploading video and requesting publication…'}
-            try:
-                if a['org'] not in assets: assets[a['org']]=buffer_upload(p,a['org'])
-                JOBS[jid][k]=publish(k,a,assets[a['org']],copy)
-            except Exception as e: JOBS[jid][k]={'state':'error','message':err(e)+' Check Buffer before retrying.'}
-    finally: Path(p).unlink(missing_ok=True)
+        open_platform(k)
+        ACCOUNTS[k]=[{'id':k,'name':'Local browser · sign in on official site'}]; SELECTED[k]=k
+    except Exception as e:
+        ACCOUNTS.pop(k,None); SELECTED.pop(k,None)
+        print('Could not open browser:',type(e).__name__,flush=True)
+
+@app.get('/api/state')
+def state():
+    return jsonify(csrf=csrf(),ai=bool(os.getenv('GEMINI_API_KEY')),accounts=ACCOUNTS,selected=SELECTED,warning='Local browser mode. Sign in and verify on official pages. Confirm each post there. Accounts are not verified by Social Studio.')
+
+@app.post('/api/connect/<k>')
+def connect(k):
+    if k not in PLATFORMS:return jsonify(error='Unsupported platform'),400
+    POOL.submit(connect_worker,k)
+    return jsonify(ok=True)
+
+@app.post('/api/select')
+def select():
+    return jsonify(ok=True)
+
+def prepare(k,p,copy):
+    page=open_platform(k)
+    # Login/verification is always manual; no passwords, OTPs or challenge handling here.
+    if any(t in page.url.lower() for t in ('/login','/checkpoint','/challenge','/accounts/login','/signin')):
+        return {'state':'manual','message':'Sign in or verify on the official page. Then prepare this video again.'}
+    if k=='instagram':
+        try:
+            create=page.get_by_role('link',name='Create',exact=True)
+            if create.count()==1 and create.is_visible(): create.click(timeout=4000)
+        except Exception: pass
+    # Select only one unambiguous video-capable input on the official page.
+    loc=page.locator('input[type=file]'); chosen=[]
+    try: loc.first.wait_for(state='attached',timeout=10000)
+    except Exception: pass
+    for i in range(min(loc.count(),20)):
+        item=loc.nth(i); accept=(item.get_attribute('accept') or '').lower()
+        if 'video' in accept or 'mp4' in accept: chosen.append(item)
+    if len(chosen)!=1:
+        return {'state':'manual','message':'Official composer opened. Upload the original MP4 there, paste your caption, and publish. No automatic upload was confirmed.'}
+    chosen[0].set_input_files(p,timeout=30000)
+    text='\n\n'.join(x for x in (copy['caption'],copy['description'],copy['hashtags']) if x)
+    filled=False
+    # Only fill explicitly labeled caption/description controls; no generic text box guesses.
+    for label in ('Caption','Description','Write a caption…','Write a caption...'):
+        try:
+            field=page.get_by_role('textbox',name=label,exact=True)
+            if field.count()==1 and field.is_visible():
+                field.fill(text,timeout=4000); filled=True; break
+        except Exception: pass
+    return {'state':'manual','message':'Video selected in the official composer. '+('Caption filled. ' if filled else 'Paste the caption using Copy post text. ')+'Review and click the platform’s Publish button. No post has been confirmed.'}
+
+def work(jid,p,choices,copy):
+    global ACTIVE
+    try:
+        for k in choices:
+            JOBS[jid][k]={'state':'working','message':'Opening official composer…'}
+            try: JOBS[jid][k]=prepare(k,p,copy)
+            except Exception as e: JOBS[jid][k]={'state':'manual','message':'Browser could not prepare automatically. Open the official composer and upload manually. No publication confirmed.'}
+    finally:
+        Path(p).unlink(missing_ok=True)
+        with BROWSER_LOCK: ACTIVE=False
 
 @app.post('/api/publish')
 def start():
+    global ACTIVE
     p=None
     try:
-        if request.form.get('consent')!='yes': raise ValueError('Confirm that you want to publish to the selected accounts.')
+        if request.form.get('consent')!='yes': raise ValueError('Confirm the selected destinations.')
         choices=json.loads(request.form.get('platforms','[]'))
-        if not isinstance(choices,list) or not choices or any(k not in PLATFORMS for k in choices): raise ValueError('Select at least one supported platform.')
-        prior=SELECTED.copy()
-        sync_accounts()
-        targets={}
-        for k in choices:
-            if SELECTED.get(k)!=prior.get(k): raise ValueError('Account changed. Refresh and confirm your destinations again.')
-            a=next((a for a in ACCOUNTS.get(k,[]) if a['id']==SELECTED.get(k)),None)
-            if not a: raise ValueError('Connect and select your '+k+' account first.')
-            targets[k]=a.copy()
+        if not isinstance(choices,list) or not choices or any(k not in PLATFORMS for k in choices): raise ValueError('Select supported destinations.')
+        choices=list(dict.fromkeys(choices))
+        if any(k not in SELECTED for k in choices): raise ValueError('Open each platform browser first.')
         copy={k:request.form.get(k,'').strip() for k in ('title','caption','description','hashtags')}
-        if 'instagram' in targets and len('\n\n'.join(x for x in (copy['caption'],copy['description'],copy['hashtags']) if x))>2200: raise ValueError('Instagram caption must be 2,200 characters or fewer.')
-        p=save_video();
-        if len(JOBS)>100:
-            for old in list(JOBS):
-                if all(v['state'] not in ('queued','working') for v in JOBS[old].values()): JOBS.pop(old,None)
-                if len(JOBS)<=75: break
-        jid=secrets.token_urlsafe(20); JOBS[jid]={k:dict(state='queued',message='Waiting to upload…') for k in targets}; POOL.submit(work,jid,p,targets,copy); p=None
+        with BROWSER_LOCK:
+            if ACTIVE: raise ValueError('A preparation job is already running.')
+            p=save_video(); jid=secrets.token_urlsafe(20); JOBS[jid]={k:{'state':'queued','message':'Waiting to prepare…'} for k in choices}; ACTIVE=True
+            POOL.submit(work,jid,p,choices,copy); p=None
         return jsonify(job=jid)
     except Exception as e: return jsonify(error=err(e)),400
     finally:
