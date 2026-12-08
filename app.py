@@ -1,5 +1,6 @@
 import os, time, secrets, tempfile, json, re, webbrowser, threading, hmac
 from pathlib import Path
+from datetime import timedelta
 from urllib.parse import urlencode, urlparse
 from concurrent.futures import ThreadPoolExecutor
 import requests
@@ -15,12 +16,21 @@ SECRET=os.getenv('SESSION_SECRET','')
 if HOSTED and (len(PASSWORD)<16 or len(SECRET)<32 or not BASE.startswith('https://')):
     raise RuntimeError('Hosted mode needs HTTPS BASE_URL, STUDIO_PASSWORD (16+ characters), SESSION_SECRET (32+ characters).')
 app.secret_key=SECRET or secrets.token_hex(32)
-app.config.update(MAX_CONTENT_LENGTH=512*1024*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=HOSTED)
+app.config.update(MAX_CONTENT_LENGTH=512*1024*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=HOSTED, PERMANENT_SESSION_LIFETIME=timedelta(days=30), SESSION_REFRESH_EACH_REQUEST=False)
 AUTH=HOSTED or bool(PASSWORD)
 LOGIN_LOCK=threading.Lock(); FAILED=[]
 VERSION=os.getenv('META_VERSION','v27.0')
 GRAPH='https://graph.facebook.com/'+VERSION
 ACCOUNTS={}; SELECTED={}; JOBS={}; POOL=ThreadPoolExecutor(max_workers=3)
+def signed_in():
+    if not session.get('authenticated'):
+        return False
+    expires = session.get('auth_until', 0)
+    if not isinstance(expires, (int, float)) or time.time() >= expires:
+        session.clear()
+        return False
+    return True
+
 def csrf():
     if 'csrf' not in session: session['csrf']=secrets.token_urlsafe(32)
     return session['csrf']
@@ -60,7 +70,7 @@ def protect():
     if request.host not in ((urlparse(BASE).netloc,) if HOSTED else ('localhost:8765','127.0.0.1:8765',urlparse(BASE).netloc)):
         return 'Invalid host',403
     if request.path=='/login': return None
-    if AUTH and not session.get('authenticated'):
+    if AUTH and not signed_in():
         if request.path.startswith('/api/'): return jsonify(error='Sign in required.'),401
         return redirect('/login')
     if request.method=='POST' and not hmac.compare_digest(request.headers.get('X-Studio-CSRF',''),csrf()):
@@ -71,18 +81,24 @@ def health(): return 'ok'
 
 @app.route('/login',methods=['GET','POST'])
 def login():
-    if not AUTH or session.get('authenticated'): return redirect('/')
+    if not AUTH or signed_in(): return redirect('/')
     message=''
+    remember = request.method == 'GET' or request.form.get('remember') == 'yes'
     if request.method=='POST':
         if not hmac.compare_digest(request.form.get('csrf',''),csrf()): return 'Invalid request token',403
         with LOGIN_LOCK:
             now=time.monotonic(); FAILED[:]=[t for t in FAILED if now-t<60]
             if len(FAILED)>=8: return 'Too many attempts. Try again in one minute.',429
             if hmac.compare_digest(request.form.get('password','').encode(),PASSWORD.encode()):
-                FAILED.clear(); session.clear(); session['authenticated']=True; return redirect('/')
+                FAILED.clear()
+                session.clear()
+                session.permanent = request.form.get('remember') == 'yes'
+                session['authenticated'] = True
+                session['auth_until'] = int(time.time()) + 30 * 24 * 60 * 60
+                return redirect('/')
             FAILED.append(now)
         message='Incorrect workspace password.'
-    return render_template_string("""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Social Studio | Sign in</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(ellipse at top right,#dcd2ff,transparent 55%),#f5f6fa;color:#182036;font:15px system-ui}main{width:min(420px,92vw);background:white;border:1px solid #e4e5ee;border-radius:22px;padding:35px;box-shadow:0 18px 60px #30276514}.logo{color:#6749ed;font-size:20px;font-weight:800}h1{font-size:28px;letter-spacing:-1px;margin:24px 0 8px}p{color:#69748b}label{display:block;margin:22px 0 8px;font-size:13px;font-weight:700}input,button{width:100%;font:inherit;border-radius:10px;padding:13px;border:1px solid #dfe3ee}button{margin-top:15px;background:#6549ed;color:white;font-weight:700;cursor:pointer;border:0}.error{color:#b43849}</style><main><div class="logo">◆ socialstudio</div><h1>Welcome back.</h1><p>Enter your private workspace password.</p><form method="post"><input type="hidden" name="csrf" value="{{token}}"><label for="pw">Workspace password</label><input id="pw" type="password" name="password" autocomplete="current-password" required autofocus><button>Sign in</button></form><p class="error" role="alert">{{message}}</p></main></html>""",token=csrf(),message=message)
+    return render_template_string("""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Social Studio | Sign in</title><style>*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(ellipse at top right,#dcd2ff,transparent 55%),#f5f6fa;color:#182036;font:15px system-ui}main{width:min(420px,92vw);background:white;border:1px solid #e4e5ee;border-radius:22px;padding:35px;box-shadow:0 18px 60px #30276514}.logo{color:#6749ed;font-size:20px;font-weight:800}h1{font-size:28px;letter-spacing:-1px;margin:24px 0 8px}p{color:#69748b}label{display:block;margin:22px 0 8px;font-size:13px;font-weight:700}input,button{width:100%;font:inherit;border-radius:10px;padding:13px;border:1px solid #dfe3ee}button{margin-top:15px;background:#6549ed;color:white;font-weight:700;cursor:pointer;border:0}.remember{display:flex;align-items:center;gap:10px;font-weight:500;margin:18px 0 5px;cursor:pointer}.remember input{width:17px;height:17px;accent-color:#6549ed;margin:0;flex-shrink:0}.hint{font-size:12px;color:#69748b;margin:5px 0 12px 27px}.error{color:#b43849}</style><main><div class="logo">◆ socialstudio</div><h1>Welcome back.</h1><p>Enter your private workspace password.</p><form method="post"><input type="hidden" name="csrf" value="{{token}}"><label for="pw">Workspace password</label><input id="pw" type="password" name="password" autocomplete="current-password" required autofocus><label class="remember"><input type="checkbox" name="remember" value="yes" {% if remember %}checked{% endif %}>Remember me for 30 days</label><p class="hint">Only use this on your own device.</p><button>Sign in</button></form><p class="error" role="alert">{{message}}</p></main></html>""",token=csrf(),message=message,remember=remember)
 
 @app.get('/logout')
 def logout():

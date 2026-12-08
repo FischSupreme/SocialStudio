@@ -1,4 +1,4 @@
-# Social Studio 2.0
+# Social Studio 2.1
 
 A private, single-workspace video publishing dashboard. Responsive HTML/CSS/JavaScript, Flask backend, Gemini video analysis, and real Meta API requests. TikTok is a **manual Studio handoff**, not automatic posting.
 
@@ -12,6 +12,10 @@ A private, single-workspace video publishing dashboard. Responsive HTML/CSS/Java
 6. Share the service URL and the workspace password privately with your mom. She signs in, connects her own accounts, and can upload and edit posts. No Gemini key is entered in the dashboard.
 
 **GitHub Pages is static hosting:** it cannot run Flask or protect secrets. If you open `index.html` on GitHub Pages, the layout is visible in preview mode, but account connections, AI and publication are unavailable. Use the Render service URL for the working app. GitHub is the source repository; Render hosts both frontend and backend.
+
+## Remember me (new in 2.1)
+
+The login form now has a checked-by-default **Remember me for 30 days** checkbox. On a private device, leave it checked to stay signed in after closing the browser. Uncheck it for a browser-session-only cookie. All logins expire at most 30 days after sign-in. Signing out or clearing cookies ends the login on that browser. Existing users must sign in once after upgrading. Keep your existing `SESSION_SECRET` and other Render settings unchanged. Remember me preserves the workspace login, not provider connections; social media accounts may still need to be reconnected after server restarts.
 
 ## Developer setup (one time)
 
