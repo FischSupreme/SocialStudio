@@ -1,11 +1,12 @@
-import base64, os, time, secrets, tempfile, json, re, webbrowser, threading, hmac
+import hashlib, base64, os, time, secrets, tempfile, json, re, webbrowser, threading, hmac
 from pathlib import Path
 from datetime import timedelta
 from urllib.parse import urlencode, urlparse
 from concurrent.futures import ThreadPoolExecutor
 import requests
-from flask import Flask, request, jsonify, redirect, send_from_directory, session, render_template_string
+from flask import Flask, request, jsonify, redirect, send_from_directory, session, render_template_string, g, has_request_context
 from dotenv import load_dotenv
+from cryptography.fernet import Fernet, InvalidToken
 ROOT=Path(__file__).resolve().parent
 load_dotenv(ROOT/'.env')
 app=Flask(__name__, static_folder=None)
@@ -21,7 +22,7 @@ AUTH=HOSTED or bool(PASSWORD)
 LOGIN_LOCK=threading.Lock(); FAILED=[]
 VERSION=os.getenv('META_VERSION','v27.0')
 GRAPH='https://graph.facebook.com/'+VERSION
-ACCOUNTS={}; SELECTED={}; JOBS={}; POOL=ThreadPoolExecutor(max_workers=3)
+JOBS={}; JOB_OWNERS={}; POOL=ThreadPoolExecutor(max_workers=3)
 def signed_in():
     if not session.get('authenticated'):
         return False
@@ -35,10 +36,53 @@ def csrf():
     if 'csrf' not in session: session['csrf']=secrets.token_urlsafe(32)
     return session['csrf']
 
-def err(e):
+KEY_COOKIE='studio_provider_keys'
+KEY_NAMES=('BUFFER_API_KEY','GEMINI_API_KEY')
+VAULT=Fernet(base64.urlsafe_b64encode(hashlib.sha256((app.secret_key+':provider-vault:v1').encode()).digest()))
+def stored_keys():
+    if not has_request_context(): return {}
+    if 'provider_keys' not in g:
+        try:
+            data=json.loads(VAULT.decrypt(request.cookies.get(KEY_COOKIE,'').encode(),ttl=30*86400))
+            g.provider_keys={k:v for k,v in data.items() if k in KEY_NAMES and isinstance(v,str)}
+        except (InvalidToken,ValueError,TypeError,AttributeError): g.provider_keys={}
+    return g.provider_keys
+
+def provider_key(k): return stored_keys().get(k) or os.getenv(k,'')
+
+def owner():
+    if 'workspace_id' not in session: session['workspace_id']=secrets.token_urlsafe(24)
+    return session['workspace_id']
+
+@app.get('/api/keys')
+def key_status():
+    saved=stored_keys()
+    return jsonify(csrf=csrf(),keys={k:{'configured':bool(provider_key(k)), 'source':'browser' if k in saved else 'server' if os.getenv(k) else 'none'} for k in KEY_NAMES})
+
+@app.post('/api/keys')
+def save_keys():
+    d=request.get_json(silent=True)
+    if not isinstance(d,dict): return jsonify(error='Invalid settings.'),400
+    values=stored_keys().copy()
+    for k in KEY_NAMES:
+        v=d.get(k,'')
+        if not isinstance(v,str) or len(v)>512 or any(c.isspace() for c in v.strip()): return jsonify(error='Invalid key format (maximum 512 characters, no spaces).'),400
+        if d.get('remove_'+k) is True: values.pop(k,None)
+        elif v.strip(): values[k]=v.strip()
+    session.pop('selected_accounts',None)
+    r=jsonify(ok=True)
+    if values:
+        token=VAULT.encrypt(json.dumps(values,separators=(',',':')).encode()).decode()
+        r.set_cookie(KEY_COOKIE,token,max_age=30*86400 if d.get('remember') is True else None,httponly=True,secure=HOSTED,samesite='Strict',path='/')
+    else: r.delete_cookie(KEY_COOKIE,path='/',secure=HOSTED,httponly=True,samesite='Strict')
+    return r
+
+def err(e, extra=()):
     s=str(e)
     for key in ['GEMINI_API_KEY','META_APP_SECRET','TIKTOK_CLIENT_SECRET','BUFFER_API_KEY']:
-        v=os.getenv(key)
+        v=provider_key(key)
+        if v: s=s.replace(v,'[redacted]')
+    for v in extra:
         if v: s=s.replace(v,'[redacted]')
     # Avoid exposing request URLs or token-like material.
     s=re.sub(r'https?://\S+', '[URL]', s)
@@ -55,9 +99,9 @@ def checked(r):
     return d
 
 PLATFORMS=('facebook','instagram','tiktok')
-def buffer(query,variables=None):
-    key=os.getenv('BUFFER_API_KEY')
-    if not key: raise ValueError('One-time setup: configure BUFFER_API_KEY on Render.')
+def buffer(query,variables=None,key=None):
+    key=key or provider_key('BUFFER_API_KEY')
+    if not key: raise ValueError('One-time setup: add your Buffer key in API Settings.')
     r=requests.post('https://api.buffer.com',json={'query':query,'variables':variables or {}},headers={'Authorization':'Bearer '+key},timeout=30,allow_redirects=False)
     if not r.ok: raise RuntimeError('Buffer API HTTP '+str(r.status_code)+'. Check your API key and permissions.')
     d=r.json()
@@ -77,13 +121,15 @@ def sync_accounts():
         if k not in PLATFORMS or a['isDisconnected'] or a['isLocked']: continue
         if (k=='instagram' and typ=='profile') or (k=='facebook' and typ!='page'): continue
         found.setdefault(k,[]).append(dict(id=a['id'],name=a.get('displayName') or a['name'],org=org))
-    ACCOUNTS.clear(); ACCOUNTS.update(found)
+    selected=session.get('selected_accounts',{}).copy()
     for k in PLATFORMS:
-        if k not in found: SELECTED.pop(k,None)
-        elif not any(a['id']==SELECTED.get(k) for a in found[k]): SELECTED[k]=found[k][0]['id']
+        if k not in found: selected.pop(k,None)
+        elif not any(a['id']==selected.get(k) for a in found[k]): selected[k]=found[k][0]['id']
+    session['selected_accounts']=selected
+    return found,selected
 
-def buffer_upload(p,org):
-    key=os.environ['BUFFER_API_KEY']; size=os.path.getsize(p)
+def buffer_upload(p,org,key):
+    size=os.path.getsize(p)
     if size>100*1024*1024: raise ValueError('Maximum video size is 100 MB in this version.')
     enc=lambda x:base64.b64encode(x.encode()).decode()
     headers={'Authorization':'Bearer '+key,'Tus-Resumable':'1.0.0','Content-Type':'application/offset+octet-stream','Upload-Length':str(size),'Upload-Metadata':'filename '+enc('video.mp4')+',organizationId '+enc(org)}
@@ -132,7 +178,7 @@ def login():
 
 @app.get('/logout')
 def logout():
-    session.clear(); return redirect('/login' if AUTH else '/')
+    session.clear(); r=redirect('/login' if AUTH else '/'); r.delete_cookie(KEY_COOKIE,path='/',secure=HOSTED,httponly=True,samesite='Strict'); return r
 
 @app.after_request
 def headers(r):
@@ -143,13 +189,12 @@ def home(): return send_from_directory(ROOT,'index.html')
 
 @app.get('/api/state')
 def state():
-    warning=''
-    if os.getenv('BUFFER_API_KEY'):
-        try: sync_accounts()
-        except Exception as e:
-            ACCOUNTS.clear(); SELECTED.clear(); warning=err(e)
-    else: warning='One-time setup required: add BUFFER_API_KEY in Render.'
-    return jsonify(csrf=csrf(),ai=bool(os.getenv('GEMINI_API_KEY')),buffer=bool(os.getenv('BUFFER_API_KEY')),accounts=ACCOUNTS,selected=SELECTED,warning=warning)
+    warning=''; accounts={}; selected={}
+    if provider_key('BUFFER_API_KEY'):
+        try: accounts,selected=sync_accounts()
+        except Exception as e: warning=err(e)
+    else: warning='One-time setup required: add your Buffer key in API Settings.'
+    return jsonify(csrf=csrf(),ai=bool(provider_key('GEMINI_API_KEY')),buffer=bool(provider_key('BUFFER_API_KEY')),accounts=accounts,selected=selected,warning=warning)
 
 @app.get('/connect/<platform>')
 def connect(platform):
@@ -159,12 +204,13 @@ def connect(platform):
 @app.post('/api/select')
 def select():
     d=request.get_json(); k=d.get('platform'); id=d.get('id')
-    if not any(a['id']==id for a in ACCOUNTS.get(k,[])): return jsonify(error='Unknown account'),400
-    SELECTED[k]=id; return jsonify(ok=True)
+    accounts,selected=sync_accounts()
+    if not any(a['id']==id for a in accounts.get(k,[])): return jsonify(error='Unknown account'),400
+    selected[k]=id; session['selected_accounts']=selected; return jsonify(ok=True)
 
 @app.post('/api/disconnect')
 def disconnect():
-    k=request.get_json().get('platform'); ACCOUNTS.pop(k,None); SELECTED.pop(k,None); return jsonify(ok=True)
+    k=request.get_json().get('platform'); selected=session.get('selected_accounts',{}).copy(); selected.pop(k,None); session['selected_accounts']=selected; return jsonify(ok=True)
 
 def save_video():
     f=request.files.get('video')
@@ -180,12 +226,12 @@ def save_video():
 
 @app.post('/api/ai')
 def ai():
-    if not os.getenv('GEMINI_API_KEY'): return jsonify(error='AI is not configured. The installer must set a Gemini key once on the server.'),400
+    if not provider_key('GEMINI_API_KEY'): return jsonify(error='AI is not configured. Add your Gemini key in API Settings.'),400
     p=None; remote=None; client=None
     try:
         p=save_video(); from google import genai
         from google.genai import types
-        client=genai.Client(api_key=os.getenv('GEMINI_API_KEY'))
+        client=genai.Client(api_key=provider_key('GEMINI_API_KEY'))
         remote=client.files.upload(file=p,config={'mime_type':'video/mp4'})
         for _ in range(120):
             if str(getattr(remote.state,'name',remote.state))=='ACTIVE': break
@@ -202,12 +248,12 @@ def ai():
             except Exception: pass
         if p: Path(p).unlink(missing_ok=True)
 
-def publish(k,a,asset,copy):
+def publish(k,a,asset,copy,key):
     text='\n\n'.join(x for x in (copy['title'] if k=='facebook' else '',copy['caption'],copy['description'],copy['hashtags']) if x)
     inp=dict(text=text,channelId=a['id'],schedulingType='automatic',mode='shareNow',assets=[{'video':{'id':asset}}],needsApproval=False)
     if k=='facebook': inp['metadata']={'facebook':{'type':'reel'}}
     if k=='instagram': inp['metadata']={'instagram':{'type':'reel','shouldShareToFeed':True}}
-    result=buffer('mutation Create($input:CreatePostInput!) { createPost(input:$input) { ... on PostActionSuccess { post { id status } } ... on MutationError { message } } }',{'input':inp})['createPost']
+    result=buffer('mutation Create($input:CreatePostInput!) { createPost(input:$input) { ... on PostActionSuccess { post { id status } } ... on MutationError { message } } }',{'input':inp},key=key)['createPost']
     if not result.get('post'): raise RuntimeError(result.get('message','Buffer rejected the post.'))
     post=result['post']; pid=post['id']; status=post['status']
     if status=='sent': return dict(state='published',message='Buffer confirmed delivery.',id=pid)
@@ -215,22 +261,22 @@ def publish(k,a,asset,copy):
     if status in ('draft','needs_approval'): return dict(state='submitted',message='Saved in Buffer; not published. Review required.',id=pid)
     return dict(state='submitted',message='Buffer accepted the immediate publish request. Check Buffer for final delivery.',id=pid)
 
-def work(jid,p,targets,copy):
+def work(jid,p,targets,copy,key):
     try:
         assets={}
         # Upload once per organization, then independently submit every selected destination.
         for org in {a['org'] for a in targets.values()}:
             for k,a in targets.items():
                 if a['org']==org: JOBS[jid][k]={'state':'working','message':'Uploading shared video…'}
-            try: assets[org]=buffer_upload(p,org)
+            try: assets[org]=buffer_upload(p,org,key)
             except Exception as e:
                 for k,a in targets.items():
-                    if a['org']==org: JOBS[jid][k]={'state':'error','message':err(e)}
+                    if a['org']==org: JOBS[jid][k]={'state':'error','message':err(e,(key,))}
         def submit(k,a):
             if a['org'] not in assets: return
             JOBS[jid][k]={'state':'working','message':'Requesting immediate publication…'}
-            try: JOBS[jid][k]=publish(k,a,assets[a['org']],copy)
-            except Exception as e: JOBS[jid][k]={'state':'error','message':err(e)+' Check Buffer before retrying.'}
+            try: JOBS[jid][k]=publish(k,a,assets[a['org']],copy,key)
+            except Exception as e: JOBS[jid][k]={'state':'error','message':err(e,(key,))+' Check Buffer before retrying.'}
         with ThreadPoolExecutor(max_workers=3) as workers:
             futures=[workers.submit(submit,k,a) for k,a in targets.items()]
             for future in futures: future.result()
@@ -243,12 +289,12 @@ def start():
         if request.form.get('consent')!='yes': raise ValueError('Confirm that you want to publish to the selected accounts.')
         choices=json.loads(request.form.get('platforms','[]'))
         if not isinstance(choices,list) or not choices or any(k not in PLATFORMS for k in choices): raise ValueError('Select at least one supported platform.')
-        prior=SELECTED.copy()
-        sync_accounts()
+        prior=session.get('selected_accounts',{}).copy()
+        accounts,selected=sync_accounts()
         targets={}
         for k in choices:
-            if SELECTED.get(k)!=prior.get(k): raise ValueError('Account changed. Refresh and confirm your destinations again.')
-            a=next((a for a in ACCOUNTS.get(k,[]) if a['id']==SELECTED.get(k)),None)
+            if selected.get(k)!=prior.get(k): raise ValueError('Account changed. Refresh and confirm your destinations again.')
+            a=next((a for a in accounts.get(k,[]) if a['id']==selected.get(k)),None)
             if not a: raise ValueError('Connect and select your '+k+' account first.')
             targets[k]=a.copy()
         copy={k:request.form.get(k,'').strip() for k in ('title','caption','description','hashtags')}
@@ -256,9 +302,9 @@ def start():
         p=save_video();
         if len(JOBS)>100:
             for old in list(JOBS):
-                if all(v['state'] not in ('queued','working') for v in JOBS[old].values()): JOBS.pop(old,None)
+                if all(v['state'] not in ('queued','working') for v in JOBS[old].values()): JOBS.pop(old,None); JOB_OWNERS.pop(old,None)
                 if len(JOBS)<=75: break
-        jid=secrets.token_urlsafe(20); JOBS[jid]={k:dict(state='queued',message='Waiting to upload…') for k in targets}; POOL.submit(work,jid,p,targets,copy); p=None
+        jid=secrets.token_urlsafe(20); JOBS[jid]={k:dict(state='queued',message='Waiting to upload…') for k in targets}; JOB_OWNERS[jid]=owner(); POOL.submit(work,jid,p,targets,copy,provider_key('BUFFER_API_KEY')); p=None
         return jsonify(job=jid)
     except Exception as e: return jsonify(error=err(e)),400
     finally:
@@ -266,7 +312,7 @@ def start():
 
 @app.get('/api/job/<jid>')
 def job(jid):
-    if jid not in JOBS: return jsonify(error='Job not found'),404
+    if jid not in JOBS or JOB_OWNERS.get(jid)!=owner(): return jsonify(error='Job not found'),404
     return jsonify(results=JOBS[jid])
 
 if __name__=='__main__':
